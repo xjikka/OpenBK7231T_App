@@ -1185,6 +1185,9 @@ void QuickTick(void* param)
 #if ENABLE_MQTT
 	MQTT_RunQuickTick();
 #endif
+#if ENABLE_SYSLOG
+	LOG_RunSyslog();
+#endif
 
 #if ENABLE_LED_BASIC
 	if (CFG_HasFlag(OBK_FLAG_LED_SMOOTH_TRANSITIONS) == true) {

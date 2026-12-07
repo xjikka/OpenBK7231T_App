@@ -16,6 +16,10 @@
 
 void addLogAdv(int level, int feature, const char *fmt, ...);
 void LOG_SetRawSocketCallback(int newFD);
+// UDP syslog (ENABLE_SYSLOG): send pending log lines, called from QuickTick
+void LOG_RunSyslog();
+const char* LOG_GetSyslogHost();
+int LOG_GetSyslogPort();
 
 #define ADDLOG_ERROR(x, fmt, ...) addLogAdv(LOG_ERROR, x, fmt, ##__VA_ARGS__)
 #define ADDLOG_WARN(x, fmt, ...)  addLogAdv(LOG_WARN, x, fmt, ##__VA_ARGS__)
