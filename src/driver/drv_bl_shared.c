@@ -180,6 +180,10 @@ void BL09XX_AppendInformationToHTTPIndexPage(http_request_t * request, int bPreS
     if ((energyCounterMinutes == NULL) && (i == OBK_CONSUMPTION_LAST_HOUR)) {
       continue;
     }
+#if ENABLE_BL_NO_ENERGY_FLASH
+    // daily stats (today, yesterday, ...) are not kept without flash
+    if (i >= OBK_CONSUMPTION__DAILY_FIRST && i <= OBK_CONSUMPTION__DAILY_LAST) continue;
+#endif
     if (i <= OBK__NUM_MEASUREMENTS || TIME_IsTimeSynced()) {
 
 			poststr(request, "<tr><td><b>");
@@ -211,9 +215,11 @@ void BL09XX_AppendInformationToHTTPIndexPage(http_request_t * request, int bPreS
       }
 
       hprintf255(request, "<br>");
+#if !ENABLE_BL_NO_ENERGY_FLASH
       if(TIME_IsTimeSynced()==false) {
         hprintf255(request,"Device time not in sync, daily energy stats disabled.");
       }
+#endif
       hprintf255(request, "</h5>");
 
       if (energyCounterStatsEnable == true)
