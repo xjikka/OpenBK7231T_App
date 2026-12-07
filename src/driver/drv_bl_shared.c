@@ -268,6 +268,9 @@ void BL09XX_AppendInformationToHTTPIndexPage(http_request_t* request, int bPreSt
 
 void BL09XX_SaveEmeteringStatistics()
 {
+#if ENABLE_BL_NO_ENERGY_FLASH
+  return;	// energy counters are RAM only, counted from power-on
+#endif
   energysensdataset_t* sensdataset = &datasetlist[BL_SENSORS_IX_0];
   #if ENABLE_BL_TWIN
   energysensdataset_t* sensdataset1 = &datasetlist[BL_SENSORS_IX_1];
@@ -1021,6 +1024,9 @@ void BL_Shared_Init(void) {
         energyCounterMinutesIndex = 0;
       }
 
+#if ENABLE_BL_NO_ENERGY_FLASH
+      addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, "ENERGYMETER values not read from flash, counting from power-on");
+#else
       addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, "Read ENERGYMETER values sz=%d", sizeof(ENERGY_METERING_DATA));
 
       HAL_GetEnergyMeterStatus(&data);
@@ -1044,6 +1050,7 @@ void BL_Shared_Init(void) {
 #endif
       ConsumptionResetTime = data.ConsumptionResetTime;
       ConsumptionSaveCounter = data.save_counter;
+#endif
       lastConsumptionSaveStamp = xTaskGetTickCount();
 
       //int HAL_SetEnergyMeterStatus(ENERGY_METERING_DATA *data);

@@ -890,6 +890,10 @@
 #define ENABLE_BL_TWIN						1
 // allow moving average energy calculation +180 bytes
 #define ENABLE_BL_MOVINGAVG					1
+// energy counters in RAM only, from power-on, no flash save/restore (fork only)
+#if !WINDOWS
+#define ENABLE_BL_NO_ENERGY_FLASH			1
+#endif
 #endif
 
 // ensure that there would be no conflicts
