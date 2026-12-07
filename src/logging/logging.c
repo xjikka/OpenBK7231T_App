@@ -13,6 +13,9 @@
 // uptime counter - seconds since boot to know how long to logg to LFS
 extern int g_secondsElapsed;
 #endif
+#if ENABLE_SYSLOG
+#include "../new_cfg.h"	// CFG_GetShortDeviceName()
+#endif
 
 #if PLATFORM_BEKEN
 // to get uart.h
@@ -158,6 +161,9 @@ static struct tag_logMemory {
 #if ENABLE_LITTLEFS && ENABLE_LOG2LFS
 	int taillfs;
 #endif
+#if ENABLE_SYSLOG
+	int tailsyslog;
+#endif
 	SemaphoreHandle_t mutex;
 } logMemory;
 
@@ -166,6 +172,9 @@ static int initialised = 0;
 static int tcpLogStarted = 0;
 
 commandResult_t log_command(const void* context, const char* cmd, const char* args, int cmdFlags);
+#if ENABLE_SYSLOG
+static commandResult_t CMD_SyslogHost(const void* context, const char* cmd, const char* args, int cmdFlags);
+#endif
 
 #if PLATFORM_BEKEN || PLATFORM_LN882H || PLATFORM_GD32VW553 || PLATFORM_ARMINO
 
@@ -309,6 +318,9 @@ static void initLog(void)
 #else
 	logMemory.head = logMemory.tailserial = logMemory.tailtcp = logMemory.tailhttp = 0;
 #endif
+#if ENABLE_SYSLOG
+	logMemory.tailsyslog = 0;
+#endif
 	logMemory.mutex = xSemaphoreCreateMutex();
 	initialised = 1;
 	startSerialLog();
@@ -348,6 +360,13 @@ static void initLog(void)
 	//cmddetail:"fn":"log_port","file":"logging/logging.c","requires":"",
 	//cmddetail:"examples":""}
 	CMD_RegisterCommand("logport", log_port, NULL);
+#endif
+#if ENABLE_SYSLOG
+	//cmddetail:{"name":"syslogHost","args":"[IP[:Port]|off]",
+	//cmddetail:"descr":"Sends log lines as UDP syslog (RFC 5424, facility local0) to the given IP, default port 514. Uses the same filter as the TCP log (loglevel, logfeature). Lines logged before Wi-Fi connects are sent once connected, as far as the log buffer holds them. Without argument prints the current setting, 'off' or 0 disables. Not saved in config, put it in autoexec.bat.",
+	//cmddetail:"fn":"CMD_SyslogHost","file":"logging/logging.c","requires":"",
+	//cmddetail:"examples":"syslogHost 192.168.0.10"}
+	CMD_RegisterCommand("syslogHost", CMD_SyslogHost, NULL);
 #endif
 
 	bk_printf("Commands registered!\r\n");
@@ -544,6 +563,12 @@ void addLogAdv(int level, int feature, const char* fmt, ...)
 			logMemory.taillfs = (logMemory.taillfs + 1) % LOGSIZE;
 		}
 #endif
+#if ENABLE_SYSLOG
+		if (logMemory.tailsyslog == logMemory.head)
+		{
+			logMemory.tailsyslog = (logMemory.tailsyslog + 1) % LOGSIZE;
+		}
+#endif
 	}
 
 	if (taken == pdTRUE) {
@@ -667,6 +692,195 @@ static int getHttp(char* buff, int buffsize) {
 	//printf("got tcp: %d:%s\r\n", len,buff);
 	return len;
 }
+
+#if ENABLE_SYSLOG
+// UDP syslog (RFC 5424). Drained from QuickTick, no own thread (saves heap).
+// Never log from here: it would feed the log back into itself.
+
+#define SYSLOG_DEFAULT_PORT			514
+#define SYSLOG_FACILITY_LOCAL0		16
+#define SYSLOG_LINE_SIZE			256
+#define SYSLOG_PACKET_SIZE			(SYSLOG_LINE_SIZE + 64)
+#define SYSLOG_READ_CHUNK			64
+#define SYSLOG_MAX_LINES_PER_RUN	8
+
+static bool g_syslogEnabled = false;
+static char g_syslogHost[16];
+static int g_syslogPort = SYSLOG_DEFAULT_PORT;
+static struct sockaddr_in g_syslogAddr;
+static int g_syslogSocket = -1;
+static int g_syslogSocketRetryAt = 0;
+static char g_syslogLine[SYSLOG_LINE_SIZE];
+static int g_syslogLineLen = 0;
+static unsigned int g_syslogSent = 0;
+static unsigned int g_syslogDropped = 0;
+
+static void Syslog_CloseSocket() {
+	if (g_syslogSocket >= 0) {
+#if WINDOWS
+		closesocket(g_syslogSocket);
+#else
+		lwip_close(g_syslogSocket);
+#endif
+	}
+	g_syslogSocket = -1;
+}
+
+// Map the level prefix written by addLogAdv to syslog severity, return prefix length.
+static int Syslog_ParseSeverity(const char* line, int* severity) {
+	// loglevelnames: NONE, Error, Warn, Info, Debug, ExtraDebug, All
+	static const unsigned char levelToSeverity[] = { 6, 3, 4, 6, 7, 7, 7 };
+	int i;
+	for (i = 1; i < (int)sizeof(levelToSeverity); i++) {
+		int n = strlen(loglevelnames[i]);
+		if (!strncmp(line, loglevelnames[i], n)) {
+			*severity = levelToSeverity[i];
+			return n;
+		}
+	}
+	*severity = 6; // raw lines without prefix
+	return 0;
+}
+
+static void Syslog_SendLine(const char* line) {
+	char packet[SYSLOG_PACKET_SIZE];
+	int severity;
+	int skip = Syslog_ParseSeverity(line, &severity);
+	int len = snprintf(packet, sizeof(packet), "<%i>1 - %s OpenBK - - - %s",
+		SYSLOG_FACILITY_LOCAL0 * 8 + severity, CFG_GetShortDeviceName(), line + skip);
+	if (len < 0) {
+		return;
+	}
+	if (len >= (int)sizeof(packet)) {
+		len = sizeof(packet) - 1;
+	}
+	if (sendto(g_syslogSocket, packet, len, 0, (struct sockaddr*)&g_syslogAddr, sizeof(g_syslogAddr)) == len) {
+		g_syslogSent++;
+	}
+	else {
+		g_syslogDropped++;
+	}
+}
+
+// Append one char to the line buffer, send the line on '\n' or when full.
+static int Syslog_AddChar(char c) {
+	if (c == '\r') {
+		return 0;
+	}
+	if (c != '\n') {
+		g_syslogLine[g_syslogLineLen++] = c;
+		if (g_syslogLineLen < SYSLOG_LINE_SIZE - 1) {
+			return 0;
+		}
+	}
+	if (g_syslogLineLen == 0) {
+		return 0;
+	}
+	g_syslogLine[g_syslogLineLen] = 0;
+	Syslog_SendLine(g_syslogLine);
+	g_syslogLineLen = 0;
+	return 1;
+}
+
+void LOG_RunSyslog() {
+	char chunk[SYSLOG_READ_CHUNK];
+	int lines = 0;
+	int count, i;
+
+	if (!g_syslogEnabled || !initialised) {
+		return;
+	}
+#if !WINDOWS
+	// keep lines in the buffer until Wi-Fi is up, so the boot log is sent too
+	if (!Main_HasWiFiConnected()) {
+		return;
+	}
+#endif
+	if (g_syslogSocket < 0) {
+		if (g_secondsElapsed < g_syslogSocketRetryAt) {
+			return;
+		}
+		g_syslogSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		if (g_syslogSocket < 0) {
+			g_syslogSocket = -1;
+			g_syslogSocketRetryAt = g_secondsElapsed + 5;
+			return;
+		}
+	}
+	// read in small chunks; chars of a partial line stay in g_syslogLine
+	while (lines < SYSLOG_MAX_LINES_PER_RUN) {
+		count = getData(chunk, sizeof(chunk), &logMemory.tailsyslog);
+		if (count <= 0) {
+			break;
+		}
+		for (i = 0; i < count; i++) {
+			lines += Syslog_AddChar(chunk[i]);
+		}
+	}
+}
+
+const char* LOG_GetSyslogHost() {
+	return g_syslogEnabled ? g_syslogHost : "";
+}
+
+int LOG_GetSyslogPort() {
+	return g_syslogPort;
+}
+
+static commandResult_t CMD_SyslogHost(const void* context, const char* cmd, const char* args, int cmdFlags) {
+	char host[sizeof(g_syslogHost)];
+	const char* colon;
+	int port = SYSLOG_DEFAULT_PORT;
+	int hostLen;
+	unsigned long addr;
+
+	Tokenizer_TokenizeString(args, 0);
+	if (Tokenizer_GetArgsCount() < 1) {
+		ADDLOG_INFO(LOG_FEATURE_CMD, "syslogHost: %s:%i %s, sent %u, dropped %u",
+			g_syslogEnabled ? g_syslogHost : "-", g_syslogPort,
+			g_syslogEnabled ? "on" : "off", g_syslogSent, g_syslogDropped);
+		return CMD_RES_OK;
+	}
+	args = Tokenizer_GetArg(0);
+	if (!stricmp(args, "off") || !strcmp(args, "0")) {
+		g_syslogEnabled = false;
+		Syslog_CloseSocket();
+		ADDLOG_INFO(LOG_FEATURE_CMD, "syslogHost: off");
+		return CMD_RES_OK;
+	}
+	colon = strchr(args, ':');
+	hostLen = colon ? (int)(colon - args) : (int)strlen(args);
+	if (hostLen <= 0 || hostLen >= (int)sizeof(host)) {
+		return CMD_RES_BAD_ARGUMENT;
+	}
+	memcpy(host, args, hostLen);
+	host[hostLen] = 0;
+	if (colon) {
+		port = atoi(colon + 1);
+		if (port <= 0 || port > 65535) {
+			return CMD_RES_BAD_ARGUMENT;
+		}
+	}
+	addr = inet_addr(host);
+	if (addr == INADDR_NONE) {
+		ADDLOG_ERROR(LOG_FEATURE_CMD, "syslogHost: '%s' is not an IP address", host);
+		return CMD_RES_BAD_ARGUMENT;
+	}
+
+	g_syslogEnabled = false;
+	Syslog_CloseSocket();
+	strcpy(g_syslogHost, host);
+	g_syslogPort = port;
+	memset(&g_syslogAddr, 0, sizeof(g_syslogAddr));
+	g_syslogAddr.sin_family = AF_INET;
+	g_syslogAddr.sin_addr.s_addr = addr;
+	g_syslogAddr.sin_port = htons(port);
+	g_syslogSocketRetryAt = 0;
+	g_syslogEnabled = true;
+	ADDLOG_INFO(LOG_FEATURE_CMD, "syslogHost: sending to %s:%i", g_syslogHost, g_syslogPort);
+	return CMD_RES_OK;
+}
+#endif // ENABLE_SYSLOG
 #if ENABLE_LITTLEFS && ENABLE_LOG2LFS
 
 // Startup log filename, chosen when the thread first opens the file.
