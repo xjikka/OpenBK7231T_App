@@ -15,6 +15,8 @@ extern int g_secondsElapsed;
 #endif
 #if ENABLE_SYSLOG
 #include "../new_cfg.h"	// CFG_GetShortDeviceName()
+#include "../driver/drv_deviceclock.h"	// TIME_IsTimeSynced(), TIME_GetCurrentTime()
+#include "../libraries/obktime/obktime.h"	// calculateComponents()
 #endif
 
 #if PLATFORM_BEKEN
@@ -362,10 +364,10 @@ static void initLog(void)
 	CMD_RegisterCommand("logport", log_port, NULL);
 #endif
 #if ENABLE_SYSLOG
-	//cmddetail:{"name":"syslogHost","args":"[IP[:Port]|off]",
-	//cmddetail:"descr":"Sends log lines as UDP syslog (RFC 5424, facility local0) to the given IP, default port 514. Uses the same filter as the TCP log (loglevel, logfeature). Lines logged before Wi-Fi connects are sent once connected, as far as the log buffer holds them. Without argument prints the current setting, 'off' or 0 disables. Not saved in config, put it in autoexec.bat.",
+	//cmddetail:{"name":"syslogHost","args":"[IP[:Port]|off] [3164|5424]",
+	//cmddetail:"descr":"Sends log lines as UDP syslog (facility local0, app name OpenBK) to the given IP, default port 514. Format RFC 5424 (default) or the older BSD RFC 3164 for receivers that need it; the timestamp is local time, sent once the clock is synced. Uses the same filter as the TCP log (loglevel, logfeature). Lines logged before Wi-Fi connects are sent once connected, as far as the log buffer holds them. Without argument prints the current setting, 'off' or 0 disables. Not saved in config, put it in autoexec.bat.",
 	//cmddetail:"fn":"CMD_SyslogHost","file":"logging/logging.c","requires":"",
-	//cmddetail:"examples":"syslogHost 192.168.0.10"}
+	//cmddetail:"examples":"syslogHost 192.168.0.10 or syslogHost 192.168.0.10:1514 3164"}
 	CMD_RegisterCommand("syslogHost", CMD_SyslogHost, NULL);
 #endif
 
@@ -694,7 +696,7 @@ static int getHttp(char* buff, int buffsize) {
 }
 
 #if ENABLE_SYSLOG
-// UDP syslog (RFC 5424). Drained from QuickTick, no own thread (saves heap).
+// UDP syslog (RFC 3164 or 5424). Drained from QuickTick, no own thread (saves heap).
 // Never log from here: it would feed the log back into itself.
 
 #define SYSLOG_DEFAULT_PORT			514
@@ -704,7 +706,11 @@ static int getHttp(char* buff, int buffsize) {
 #define SYSLOG_READ_CHUNK			64
 #define SYSLOG_MAX_LINES_PER_RUN	8
 
+#define SYSLOG_FORMAT_3164			3164
+#define SYSLOG_FORMAT_5424			5424
+
 static bool g_syslogEnabled = false;
+static int g_syslogFormat = SYSLOG_FORMAT_5424;
 static char g_syslogHost[16];
 static int g_syslogPort = SYSLOG_DEFAULT_PORT;
 static struct sockaddr_in g_syslogAddr;
@@ -742,12 +748,46 @@ static int Syslog_ParseSeverity(const char* line, int* severity) {
 	return 0;
 }
 
+// Local time as "Mmm dd hh:mm:ss " (RFC 3164) or "yyyy-mm-ddThh:mm:ss+hh:mm" (RFC 5424).
+// Until the clock is synced: empty (3164) or "-" (5424).
+static void Syslog_FormatTimestamp(char* buf, int size) {
+	static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+	TimeComponents tc;
+	int ofs;
+	strcpy(buf, g_syslogFormat == SYSLOG_FORMAT_5424 ? "-" : "");
+	if (!TIME_IsTimeSynced()) {
+		return;
+	}
+	tc = calculateComponents(TIME_GetCurrentTime());
+	if (tc.month < 1 || tc.month > 12) {
+		return;
+	}
+	if (g_syslogFormat == SYSLOG_FORMAT_5424) {
+		ofs = (int)(TIME_GetCurrentTime() - TIME_GetCurrentTimeWithoutOffset()) / 60;
+		snprintf(buf, size, "%04i-%02i-%02iT%02i:%02i:%02i%c%02i:%02i", tc.year, tc.month, tc.day,
+			tc.hour, tc.minute, tc.second, ofs < 0 ? '-' : '+', abs(ofs) / 60, abs(ofs) % 60);
+	}
+	else {
+		snprintf(buf, size, "%.3s %2i %02i:%02i:%02i ", months + 3 * (tc.month - 1),
+			tc.day, tc.hour, tc.minute, tc.second);
+	}
+}
+
 static void Syslog_SendLine(const char* line) {
 	char packet[SYSLOG_PACKET_SIZE];
-	int severity;
+	char timestamp[32];
+	int severity, pri, len;
 	int skip = Syslog_ParseSeverity(line, &severity);
-	int len = snprintf(packet, sizeof(packet), "<%i>1 - %s OpenBK - - - %s",
-		SYSLOG_FACILITY_LOCAL0 * 8 + severity, CFG_GetShortDeviceName(), line + skip);
+	pri = SYSLOG_FACILITY_LOCAL0 * 8 + severity;
+	Syslog_FormatTimestamp(timestamp, sizeof(timestamp));
+	if (g_syslogFormat == SYSLOG_FORMAT_5424) {
+		len = snprintf(packet, sizeof(packet), "<%i>1 %s %s OpenBK - - - %s",
+			pri, timestamp, CFG_GetShortDeviceName(), line + skip);
+	}
+	else {
+		len = snprintf(packet, sizeof(packet), "<%i>%s%s OpenBK: %s",
+			pri, timestamp, CFG_GetShortDeviceName(), line + skip);
+	}
 	if (len < 0) {
 		return;
 	}
@@ -831,13 +871,14 @@ static commandResult_t CMD_SyslogHost(const void* context, const char* cmd, cons
 	char host[sizeof(g_syslogHost)];
 	const char* colon;
 	int port = SYSLOG_DEFAULT_PORT;
+	int format = SYSLOG_FORMAT_5424;
 	int hostLen;
 	unsigned long addr;
 
 	Tokenizer_TokenizeString(args, 0);
 	if (Tokenizer_GetArgsCount() < 1) {
-		ADDLOG_INFO(LOG_FEATURE_CMD, "syslogHost: %s:%i %s, sent %u, dropped %u",
-			g_syslogEnabled ? g_syslogHost : "-", g_syslogPort,
+		ADDLOG_INFO(LOG_FEATURE_CMD, "syslogHost: %s:%i RFC %i %s, sent %u, dropped %u",
+			g_syslogEnabled ? g_syslogHost : "-", g_syslogPort, g_syslogFormat,
 			g_syslogEnabled ? "on" : "off", g_syslogSent, g_syslogDropped);
 		return CMD_RES_OK;
 	}
@@ -861,6 +902,12 @@ static commandResult_t CMD_SyslogHost(const void* context, const char* cmd, cons
 			return CMD_RES_BAD_ARGUMENT;
 		}
 	}
+	if (Tokenizer_GetArgsCount() >= 2) {
+		format = Tokenizer_GetArgInteger(1);
+		if (format != SYSLOG_FORMAT_3164 && format != SYSLOG_FORMAT_5424) {
+			return CMD_RES_BAD_ARGUMENT;
+		}
+	}
 	addr = inet_addr(host);
 	if (addr == INADDR_NONE) {
 		ADDLOG_ERROR(LOG_FEATURE_CMD, "syslogHost: '%s' is not an IP address", host);
@@ -871,13 +918,14 @@ static commandResult_t CMD_SyslogHost(const void* context, const char* cmd, cons
 	Syslog_CloseSocket();
 	strcpy(g_syslogHost, host);
 	g_syslogPort = port;
+	g_syslogFormat = format;
 	memset(&g_syslogAddr, 0, sizeof(g_syslogAddr));
 	g_syslogAddr.sin_family = AF_INET;
 	g_syslogAddr.sin_addr.s_addr = addr;
 	g_syslogAddr.sin_port = htons(port);
 	g_syslogSocketRetryAt = 0;
 	g_syslogEnabled = true;
-	ADDLOG_INFO(LOG_FEATURE_CMD, "syslogHost: sending to %s:%i", g_syslogHost, g_syslogPort);
+	ADDLOG_INFO(LOG_FEATURE_CMD, "syslogHost: sending to %s:%i, RFC %i", g_syslogHost, g_syslogPort, g_syslogFormat);
 	return CMD_RES_OK;
 }
 #endif // ENABLE_SYSLOG
