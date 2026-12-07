@@ -791,9 +791,15 @@ static int http_tasmota_json_status_generic(void* request, jsonCb_t printer) {
 	printer(request, "\"SerialLog\":2,");
 	printer(request, "\"WebLog\":2,");
 	printer(request, "\"MqttLog\":0,");
+#if ENABLE_SYSLOG
+	printer(request, "\"SysLog\":%i,", LOG_GetSyslogHost()[0] ? g_loglevel : 0);
+	printer(request, "\"LogHost\":\"%s\",", LOG_GetSyslogHost());
+	printer(request, "\"LogPort\":%i,", LOG_GetSyslogPort());
+#else
 	printer(request, "\"SysLog\":0,");
 	printer(request, "\"LogHost\":\"\",");
 	printer(request, "\"LogPort\":514,");
+#endif
 	printer(request, "\"SSId1\":\"%s\",", CFG_GetWiFiSSID());
 	printer(request, "\"SSId2\":\"%s\",", CFG_GetWiFiSSID2());
 	printer(request, "\"TelePeriod\":300,");

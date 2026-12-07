@@ -146,6 +146,8 @@
 
 #elif WINDOWS
 
+#define ENABLE_SYSLOG							1
+
 #if LINUX
 
 #else
@@ -297,6 +299,7 @@
 #define ENABLE_TASMOTADEVICEGROUPS				1
 #define ENABLE_LITTLEFS							1
 #define ENABLE_NTP								1
+#define ENABLE_SYSLOG							1
 // #define ENABLE_TIME_DST						1
 #define ENABLE_TIME_SUNRISE_SUNSET				1
 #define ENABLE_DRIVER_LED						1

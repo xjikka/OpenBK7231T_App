@@ -850,6 +850,7 @@
     <ClCompile Include="src\selftest\selftest_tasmota.c" />
     <ClCompile Include="src\selftest\selftest_tclAC.c" />
     <ClCompile Include="src\selftest\selftest_tokenizer.c" />
+    <ClCompile Include="src\selftest\selftest_syslog.c" />
     <ClCompile Include="src\selftest\selftest_tuyaMCU.c" />
     <ClCompile Include="src\selftest\selftest_tuyaMCU_batteryPowered.c" />
     <ClCompile Include="src\selftest\selftest_twoPWMsOneChannel.c" />
