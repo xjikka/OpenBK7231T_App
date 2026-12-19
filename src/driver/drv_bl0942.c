@@ -76,6 +76,31 @@ static uint32_t PrevCfCnt[2] = {CF_CNT_INVALID, CF_CNT_INVALID};
 static uint32_t PrevCfCnt[1] = {CF_CNT_INVALID};
 #endif
 
+// set by command BL0942raw, logs every received UART packet
+static byte bl0942_logRaw = 0;
+
+static void BL0942_LogRawPacket(int adeviceindex, const byte *pkt, const bl0942_data_t *data) {
+    char hex[BL0942_UART_PACKET_LEN * 2 + 1];
+    int i;
+
+    for (i = 0; i < BL0942_UART_PACKET_LEN; i++) {
+        sprintf(hex + i * 2, "%02X", pkt[i]);
+    }
+    addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER,
+              "BL0942 raw %i: %s i=%u v=%u w=%i cf=%u f=%u", adeviceindex, hex,
+              (unsigned int)data->i_rms, (unsigned int)data->v_rms, (int)data->watt,
+              (unsigned int)data->cf_cnt, (unsigned int)data->freq);
+}
+
+static commandResult_t CMD_BL0942raw(const void *context, const char *cmd, const char *args, int cmdFlags) {
+    Tokenizer_TokenizeString(args, 0);
+    if (Tokenizer_CheckArgsCountAndPrintWarning(cmd, 1)) {
+        return CMD_RES_NOT_ENOUGH_ARGUMENTS;
+    }
+    bl0942_logRaw = Tokenizer_GetArgInteger(0) ? 1 : 0;
+    return CMD_RES_OK;
+}
+
 static int32_t Int24ToInt32(int32_t val) {
     return (val & (1 << 23) ? val | (0xFF << 24) : val);
 }
@@ -121,6 +146,9 @@ static int BL0942_UART_TryToGetNextPacket() {
   cs = UART_GetDataSize();
 
   if(cs < BL0942_UART_PACKET_LEN) {
+    if (bl0942_logRaw) {
+      addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, "BL0942 raw 0: no packet, %i bytes", cs);
+    }
     return 0;
   }
   // skip garbage data (should not happen)
@@ -168,6 +196,13 @@ static int BL0942_UART_TryToGetNextPacket() {
   data.cf_cnt =
     (UART_GetByte(15) << 16) | (UART_GetByte(14) << 8) | UART_GetByte(13);
   data.freq = (UART_GetByte(17) << 8) | UART_GetByte(16);
+  if (bl0942_logRaw) {
+    byte pkt[BL0942_UART_PACKET_LEN];
+    for(i = 0; i < BL0942_UART_PACKET_LEN; i++) {
+      pkt[i] = UART_GetByte(i);
+    }
+    BL0942_LogRawPacket(BL0942_DEVICE_INDEX_0, pkt, &data);
+  }
   ScaleAndUpdate(&data);
 
   UART_ConsumeBytes(BL0942_UART_PACKET_LEN);
@@ -184,6 +219,9 @@ static int BL0942_UART_TryToGetNextPacket(int adeviceindex, int auartindex) {
 	cs = UART_GetDataSizeEx(auartindex);
 
 	if(cs < BL0942_UART_PACKET_LEN) {
+		if (bl0942_logRaw) {
+			addLogAdv(LOG_INFO, LOG_FEATURE_ENERGYMETER, "BL0942 raw %i: no packet, %i bytes", adeviceindex, cs);
+		}
 		return 0;
 	}
 	// skip garbage data (should not happen)
@@ -231,6 +269,13 @@ static int BL0942_UART_TryToGetNextPacket(int adeviceindex, int auartindex) {
     data.cf_cnt =
         (UART_GetByteEx(auartindex, 15) << 16) | (UART_GetByteEx(auartindex, 14) << 8) | UART_GetByteEx(auartindex, 13);
     data.freq = (UART_GetByteEx(auartindex, 17) << 8) | UART_GetByteEx(auartindex, 16);
+    if (bl0942_logRaw) {
+        byte pkt[BL0942_UART_PACKET_LEN];
+        for(i = 0; i < BL0942_UART_PACKET_LEN; i++) {
+            pkt[i] = UART_GetByteEx(auartindex, i);
+        }
+        BL0942_LogRawPacket(adeviceindex, pkt, &data);
+    }
     ScaleAndUpdate(adeviceindex, &data);
     UART_ConsumeBytesEx(auartindex, BL0942_UART_PACKET_LEN);
 	return BL0942_UART_PACKET_LEN;
@@ -325,6 +370,10 @@ static void BL0942_Init(void) {
 
     PwrCal_Init(PWR_CAL_DIVIDE, DEFAULT_VOLTAGE_CAL, DEFAULT_CURRENT_CAL,
                 DEFAULT_POWER_CAL);
+
+#if !ENABLE_BL_TWIN
+    CMD_RegisterCommand("BL0942raw", CMD_BL0942raw, NULL);
+#endif
 }
 
 // THIS IS called by 'startDriver BL0942' command
@@ -483,6 +532,11 @@ void BL0942_AddCommands(void) {
   //cmddetail:"fn":"CMD_BL0942opts","file":"driver/drv_bl0942.c","requires":"",
   //cmddetail:"examples":""}
   CMD_RegisterCommand("BL0942opts", CMD_BL0942opts, NULL);
+  //cmddetail:{"name":"BL0942raw","args":"[0/1]",
+  //cmddetail:"descr":"Log every BL0942 UART packet as hex with the raw register values (current, voltage, power, CF counter, frequency), before calibration and averaging.",
+  //cmddetail:"fn":"CMD_BL0942raw","file":"driver/drv_bl0942.c","requires":"",
+  //cmddetail:"examples":"BL0942raw 1"}
+  CMD_RegisterCommand("BL0942raw", CMD_BL0942raw, NULL);
 }
 #endif
 // close ENABLE_DRIVER_BL0942 
