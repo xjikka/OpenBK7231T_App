@@ -2214,6 +2214,43 @@ static uint32_t g_time = 0;
 static uint32_t g_last_time = 0;
 static int activepoll_time = 0; // time to keep polling active until
 
+// Debug log for toggle inputs: every raw level change and every accepted change.
+#define PIN_TGLLOG_MAX_PER_SEC 12
+static byte g_tglLogRaw[PLATFORM_GPIO_MAX];
+static uint32_t g_tglLogSince[PLATFORM_GPIO_MAX];
+static uint32_t g_tglLogSec;
+static int g_tglLogCnt;
+
+static void PIN_LogToggleRaw(int pin, int value) {
+	uint32_t sec;
+
+	if (g_tglLogRaw[pin] == value) {
+		return;
+	}
+	sec = g_time / 1000;
+	if (sec != g_tglLogSec) {
+		if (g_tglLogCnt > PIN_TGLLOG_MAX_PER_SEC) {
+			addLogAdv(LOG_INFO, LOG_FEATURE_GENERAL, "TglIn: %i more raw changes not logged",
+				g_tglLogCnt - PIN_TGLLOG_MAX_PER_SEC);
+		}
+		g_tglLogSec = sec;
+		g_tglLogCnt = 0;
+	}
+	g_tglLogCnt++;
+	if (g_tglLogCnt <= PIN_TGLLOG_MAX_PER_SEC) {
+		addLogAdv(LOG_INFO, LOG_FEATURE_GENERAL, "TglIn: P%i raw %i->%i after %u ms, valid %i, t=%u",
+			pin, (int)g_tglLogRaw[pin], value, (unsigned int)(g_time - g_tglLogSince[pin]),
+			(int)g_lastValidState[pin], (unsigned int)g_time);
+	}
+	g_tglLogRaw[pin] = value;
+	g_tglLogSince[pin] = g_time;
+}
+
+static void PIN_LogToggleAccepted(int pin, int value) {
+	addLogAdv(LOG_INFO, LOG_FEATURE_GENERAL, "TglIn: P%i accepted %i after %u ms stable, toggling ch %i, t=%u",
+		pin, value, (unsigned int)(g_time - g_tglLogSince[pin]), g_cfg.pins.channels[pin], (unsigned int)g_time);
+}
+
 //  background ticks, timer repeat invoking interval defined by PIN_TMR_DURATION.
 void PIN_ticks(void* param)
 {
@@ -2374,10 +2411,12 @@ void PIN_ticks(void* param)
 			else if (g_cfg.pins.roles[i] == IOR_ToggleChannelOnToggle
 				|| g_cfg.pins.roles[i] == IOR_ToggleChannelOnToggle_pd) {
 				value = PIN_ReadDigitalInputValue_WithInversionIncluded(i);
+				PIN_LogToggleRaw(i, value);
 			
 				if (value) {
 					if (g_times[i] > debounceMS) {
 						if (g_lastValidState[i] != value) {
+							PIN_LogToggleAccepted(i, value);
 							g_lastValidState[i] = value;
 			
 							if (!CFG_HasFlag(OBK_FLAG_BUTTON_DISABLE_ALL)) {
@@ -2394,6 +2433,7 @@ void PIN_ticks(void* param)
 				} else {
 					if (g_times2[i] > debounceMS) {
 						if (g_lastValidState[i] != value) {
+							PIN_LogToggleAccepted(i, value);
 							g_lastValidState[i] = value;
 			
 							if (!CFG_HasFlag(OBK_FLAG_BUTTON_DISABLE_ALL)) {
