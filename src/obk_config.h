@@ -892,7 +892,7 @@
 #define ENABLE_BL_MOVINGAVG					1
 // energy counters in RAM only, from power-on, no flash save/restore (fork only)
 #if !WINDOWS
-#define ENABLE_BL_NO_ENERGY_FLASH			1
+//#define ENABLE_BL_NO_ENERGY_FLASH			1
 #endif
 #endif
 
